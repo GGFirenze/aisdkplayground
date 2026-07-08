@@ -2,7 +2,8 @@ import "dotenv/config";
 import express, { type Request, type Response } from "express";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
-import { AmplitudeAI, AIConfig, OpenAI, trackScore, type ChatCompletionResponse } from "@amplitude/ai";
+import { AmplitudeAI, AIConfig, OpenAI, trackScore } from "@amplitude/ai";
+import type OpenAISDK from "openai";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = __dirname.endsWith("/dist") ? join(__dirname, "..") : __dirname;
@@ -17,6 +18,11 @@ const openai = new OpenAI({
   apiKey: process.env.OPENROUTER_API_KEY!,
   baseUrl: "https://openrouter.ai/api/v1",
 });
+
+// Underlying (unwrapped) OpenAI client. We call this directly and track the AI
+// response manually with trackAiMessage() so we own the [Agent] Message ID and
+// can link user-feedback [Agent] Score events back to the exact response.
+const rawOpenAI = openai.client as unknown as OpenAISDK;
 
 const agent = ai.agent("sandbox-chatbot", {
   description: "A sandbox chatbot for testing the Amplitude AI SDK",
@@ -52,28 +58,35 @@ app.post("/api/chat", async (req: Request, res: Response) => {
         { role: "user" as const, content: message },
       ];
 
-      const response = (await openai.chat.completions.create(
-        {
-          model: process.env.OPENROUTER_MODEL ?? "openrouter/auto",
-          messages,
-          max_tokens: 512,
-        },
-        // Wrapper auto-tracks user messages from `messages`; we already call
-        // s.trackUserMessage() above, so disable it here to avoid emitting
-        // two [Agent] User Message events per turn (breaks turn pairing).
-        { trackInputMessages: false },
-      )) as ChatCompletionResponse;
+      const model = process.env.OPENROUTER_MODEL ?? "openrouter/auto";
+      const startedAt = Date.now();
+      const response = await rawOpenAI.chat.completions.create({
+        model,
+        messages,
+        max_tokens: 512,
+      });
+      const latencyMs = Date.now() - startedAt;
 
-      return response.choices[0].message.content ?? "";
+      const content = response.choices[0]?.message?.content ?? "";
+
+      // Manual tracking -> returns the [Agent] Message ID we hand back to the
+      // client so thumbs up/down can target this exact AI response.
+      const messageId = s.trackAiMessage(content, response.model ?? model, "openrouter", latencyMs, {
+        inputTokens: response.usage?.prompt_tokens,
+        outputTokens: response.usage?.completion_tokens,
+        totalTokens: response.usage?.total_tokens,
+      });
+
+      return { content, messageId };
     });
 
     await ai.flush();
-    res.json({ response: result });
+    res.json({ response: result.content, messageId: result.messageId });
   } catch (err: unknown) {
     console.error("Chat error:", err);
-    // Flush here too: the wrapper buffers an error [Agent] AI Response when the
-    // LLM call throws. Without this flush those events are lost — which is why
-    // failed turns showed no AI Response in Agent Analytics.
+    // Flush here too: pending [Agent] events are buffered when the LLM call
+    // throws. Without this flush those events are lost, which is why failed
+    // turns showed no data in Agent Analytics.
     await ai.flush();
     const errorMessage = err instanceof Error ? err.message : "Unknown error";
     res.status(500).json({ error: errorMessage });
