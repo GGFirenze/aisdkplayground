@@ -52,11 +52,17 @@ app.post("/api/chat", async (req: Request, res: Response) => {
         { role: "user" as const, content: message },
       ];
 
-      const response = (await openai.chat.completions.create({
-        model: "openrouter/free",
-        messages,
-        max_tokens: 512,
-      })) as ChatCompletionResponse;
+      const response = (await openai.chat.completions.create(
+        {
+          model: process.env.OPENROUTER_MODEL ?? "openrouter/auto",
+          messages,
+          max_tokens: 512,
+        },
+        // Wrapper auto-tracks user messages from `messages`; we already call
+        // s.trackUserMessage() above, so disable it here to avoid emitting
+        // two [Agent] User Message events per turn (breaks turn pairing).
+        { trackInputMessages: false },
+      )) as ChatCompletionResponse;
 
       return response.choices[0].message.content ?? "";
     });
@@ -65,6 +71,10 @@ app.post("/api/chat", async (req: Request, res: Response) => {
     res.json({ response: result });
   } catch (err: unknown) {
     console.error("Chat error:", err);
+    // Flush here too: the wrapper buffers an error [Agent] AI Response when the
+    // LLM call throws. Without this flush those events are lost — which is why
+    // failed turns showed no AI Response in Agent Analytics.
+    await ai.flush();
     const errorMessage = err instanceof Error ? err.message : "Unknown error";
     res.status(500).json({ error: errorMessage });
   }
